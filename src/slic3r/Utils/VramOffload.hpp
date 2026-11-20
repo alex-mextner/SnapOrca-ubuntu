@@ -46,6 +46,9 @@ std::optional<unsigned long long> parse_stat_start_ticks(const std::string& stat
 std::optional<unsigned long long> process_start_ticks(pid_t pid);
 // True when `pid` runs and its start time is `start_ticks` (a reused pid has another one).
 bool process_alive(pid_t pid, unsigned long long start_ticks);
+// This process's pid as /proc (and with it NVML, the daemons and systemd) knows it. Equal to getpid() except in a pid
+// namespace that keeps the host's /proc, where getpid() would name an unrelated process there.
+pid_t own_pid();
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Control protocol client: newline-delimited JSON, one request per connection.
@@ -124,11 +127,14 @@ struct GpuSnapshot
     std::uint64_t           free_bytes{0};
     std::vector<GpuProcess> processes;       // compute contexts: where the daemons show up
     std::vector<unsigned int> graphics_pids; // graphics contexts: where a rendering process like Orca shows up
+    bool                    readable{true};  // false: NVML could not be queried for this GPU (kept so it still counts as one)
+    bool                    graphics_known{false}; // the graphics list was obtained (also for an unreadable GPU)
 };
 
-// The GPU Orca draws on: the one whose graphics process list holds `self_pid`, else the one whose compute list does. At
+// The GPU Orca draws on: the one whose graphics process list holds `self_pid`, else the one whose compute list does, but
+// that only when every GPU's graphics list is known (otherwise the GPU that draws may be one whose list is missing). At
 // either tier exactly one GPU may match; several matches are ambiguous (the order of enumeration must not decide) and
-// give nullopt. Without a match: the only GPU if there is one; with several GPUs nullopt, so that nothing is offered
+// give nullopt. Without a (trusted) match: the only GPU if there is one; with several GPUs nullopt, so that nothing is offered
 // rather than a guess made.
 std::optional<std::size_t> choose_render_gpu(const std::vector<GpuSnapshot>& gpus, unsigned int self_pid);
 

@@ -142,9 +142,12 @@ void VramOffloadController::on_preview_entered()
     }
     // No decision pending for this entry (nothing to offer, leases kept, feature off): a deferral left by an earlier
     // entry, whose own cleanup was skipped as stale, must not outlive it, or the toolpaths would never reach the GPU.
+    // Inline, so that the load right after (do_reslice) is a full one; the preview is still hidden, which the end of the
+    // deferral accounts for (Plater::set_toolpath_upload_deferred).
     if (!m_flow.upload_deferred())
         end_deferral();
-    // Once the preview is shown (set_current_panel is still running): freed toolpaths that entering does not reload.
+    // Once the preview is shown (set_current_panel is still running): freed toolpaths that entering does not reload
+    // (imported G-code) are rebuilt.
     CallAfter([this] { m_plater.rebuild_released_preview(); });
 }
 
@@ -172,7 +175,7 @@ std::shared_ptr<VramOffloadController::ProbeShared> VramOffloadController::start
 {
     auto mailbox = m_mailbox;
     auto shared  = std::make_shared<ProbeShared>();
-    const unsigned int self_pid = static_cast<unsigned int>(::getpid());
+    const unsigned int self_pid = static_cast<unsigned int>(VramOffload::own_pid());
     std::thread([this, mailbox, shared, policy, min_free_bytes, self_pid] {
         ProbeResult result;
         result.min_free_bytes = min_free_bytes;

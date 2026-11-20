@@ -170,6 +170,21 @@ Consumer consumer_of(const std::string& name, const fs::path& socket)
 
 } // namespace
 
+TEST_CASE("The own pid is the one /proc knows", "[VramOffload]")
+{
+    // Outside a pid namespace with the host's /proc it is plain getpid(); either way /proc/<pid> is this very process.
+    const pid_t pid = own_pid();
+    CHECK(pid > 0); // getpid() outside a pid namespace with the host's /proc; the host's number inside one
+    const auto ticks = process_start_ticks(pid);
+    REQUIRE(ticks.has_value());
+    CHECK(process_alive(pid, *ticks));
+    // The start time read through /proc/self is the one read through the pid.
+    std::ifstream self("/proc/self/stat");
+    std::string   line;
+    std::getline(self, line);
+    CHECK(parse_stat_start_ticks(line) == ticks);
+}
+
 TEST_CASE("Process start time parsing survives odd command names", "[VramOffload]")
 {
     // "(a) b) c (d)" holds spaces and parentheses: the fields begin after the LAST ')'.
@@ -325,6 +340,54 @@ TEST_CASE("NVML probe is off cleanly when the library is missing", "[VramOffload
     CHECK_FALSE(why.empty());
 }
 
+TEST_CASE("The probe judges the readable GPUs and says why when none is", "[VramOffload]")
+{
+    // The fake NVML (fake_nvml.cpp) has two GPUs; FAKE_NVML picks which of them cannot be queried.
+    constexpr unsigned int self = 4242;
+    ::setenv("FAKE_NVML_SELF", "4242", 1);
+    struct Unset
+    {
+        ~Unset()
+        {
+            ::unsetenv("FAKE_NVML");
+            ::unsetenv("FAKE_NVML_SELF");
+        }
+    } unset;
+    std::string why;
+
+    SECTION("one unreadable GPU does not switch the feature off for the one that draws")
+    {
+        ::setenv("FAKE_NVML", "second-unreadable", 1);
+        const auto gpu = probe_gpu(FAKE_NVML_PATH, &why, self);
+        REQUIRE(gpu.has_value());
+        CHECK(gpu->index == 0);
+        CHECK(gpu->free_bytes == (1ULL << 30));
+        REQUIRE(gpu->processes.size() == 1);
+        CHECK(gpu->processes[0].pid == 100);
+        REQUIRE(gpu->graphics_pids.size() == 1);
+        CHECK(gpu->graphics_pids[0] == self);
+    }
+    SECTION("when the GPU that draws cannot be read, nothing is offered (the other GPU is not a stand-in)")
+    {
+        ::setenv("FAKE_NVML", "drawing-unreadable", 1);
+        // GPU 0 is readable and lists this process as a compute client too, but GPU 1 is the one that draws.
+        CHECK_FALSE(probe_gpu(FAKE_NVML_PATH, &why, self).has_value());
+        CHECK(why == "the GPU this process draws on could not be read through NVML");
+    }
+    SECTION("no readable GPU: the NVML failure is the reason")
+    {
+        ::setenv("FAKE_NVML", "both-unreadable", 1);
+        CHECK_FALSE(probe_gpu(FAKE_NVML_PATH, &why, self).has_value());
+        CHECK(why == "an NVML query failed");
+    }
+    SECTION("a unique graphics match is not trusted while another GPU's graphics list is unknown")
+    {
+        ::setenv("FAKE_NVML", "graphics-unknown", 1);
+        CHECK_FALSE(probe_gpu(FAKE_NVML_PATH, &why, self).has_value());
+        CHECK(why.find("cannot be told with certainty") != std::string::npos);
+    }
+}
+
 TEST_CASE("The GPU Orca renders on is picked among several", "[VramOffload]")
 {
     GpuSnapshot a;
@@ -336,6 +399,7 @@ TEST_CASE("The GPU Orca renders on is picked among several", "[VramOffload]")
     b.free_bytes    = 1ULL << 30;
     b.graphics_pids = {222, 4242};
     b.processes     = {{100, 2ULL << 30}};
+    a.graphics_known = b.graphics_known = true;
 
     CHECK_FALSE(choose_render_gpu({}, 4242).has_value());
     // Two GPUs: the one listing this process as a graphics client, not index 0.
@@ -350,6 +414,15 @@ TEST_CASE("The GPU Orca renders on is picked among several", "[VramOffload]")
     GpuSnapshot c = a;
     c.processes   = {{4242, 1ULL << 20}};
     CHECK(choose_render_gpu({a, c}, 4242) == std::optional<std::size_t>(1));
+    // ... but not when another GPU's graphics list is unknown: that one may be the GPU that draws.
+    GpuSnapshot no_graphics_list = a;
+    no_graphics_list.graphics_pids.clear();
+    no_graphics_list.graphics_known = false;
+    CHECK_FALSE(choose_render_gpu({no_graphics_list, c}, 4242).has_value());
+    // A single GPU needs neither.
+    CHECK(choose_render_gpu({no_graphics_list}, 4242) == std::optional<std::size_t>(0));
+    // A graphics match is not trusted either while another GPU's list is unknown (it may be a secondary context).
+    CHECK_FALSE(choose_render_gpu({a, no_graphics_list}, 111).has_value());
 
     // Graphics beats compute: GPU 0 holds a compute context of this pid, GPU 1 the graphics one that draws.
     GpuSnapshot compute_only = a;
@@ -601,6 +674,29 @@ TEST_CASE("Restorer: a holder pid with another start time counts as already dead
     CHECK(run_restore_watch(file) == 0);
     CHECK(daemon.requests_of("restore").size() == 1);
     CHECK_FALSE(fs::exists(file));
+}
+
+TEST_CASE("Restorer: a holder it cannot see never gets a ready marker", "[VramOffload]")
+{
+    TempDir  dir;
+    const fs::path file  = dir.path / "vram-offload-unseen.json";
+    const fs::path ready = restorer_ready_file(file);
+    // The marker, if any, would exist while the helper talks to the daemon: look at that moment.
+    std::atomic<bool> marker_seen_at_restore{false};
+    FakeDaemon daemon(dir.path / "w.sock", [&](const json&) {
+        marker_seen_at_restore = fs::exists(ready);
+        return ok_reply();
+    });
+    RestoreState state;
+    state.orca_pid   = ::getpid(); // a pid the helper sees, but not with this start time: as good as another pid namespace
+    state.orca_start = process_start_ticks(::getpid()).value_or(0) + 7;
+    state.items      = {{"wyoming-whisper", dir.path / "w.sock", "lease-unseen"}};
+    REQUIRE(write_state_file(file, state));
+
+    CHECK(run_restore_watch(file) == 0);
+    CHECK(daemon.requests_of("restore").size() == 1);
+    CHECK_FALSE(marker_seen_at_restore); // so ensure_restorer_unit() would have refused to offload
+    CHECK_FALSE(fs::exists(ready));
 }
 
 TEST_CASE("Restorer: an emptied state file means nothing to do", "[VramOffload]")

@@ -19219,8 +19219,17 @@ void Plater::set_toolpath_upload_deferred(bool deferred)
         return;
     }
     // A load that ran meanwhile left the toolpath buffers out; load the preview again now that the VRAM is settled.
-    if (p->preview->end_vram_offload_deferral())
+    if (!p->preview->end_vram_offload_deferral())
+        return;
+    if (p->preview->IsShown()) {
+        p->preview->take_toolpaths_released(); // this reload rebuilds what a release freed as well
         reload_gcode_preview();
+        return;
+    }
+    // Hidden: reload_print() would only note a cleanup, which an imported G-code never acts on (entering does not reload
+    // it). Drop the toolpath-less load and mark it for the rebuild that the next entry posts.
+    p->preview->get_canvas3d()->reset_gcode_toolpaths();
+    p->preview->forget_loaded_print();
 }
 
 bool Plater::release_preview_gpu_buffers()
@@ -19247,7 +19256,9 @@ bool Plater::release_preview_gpu_buffers()
 
 void Plater::rebuild_released_preview()
 {
-    if (p->preview == nullptr || !p->preview->take_toolpaths_released())
+    // Hidden again before this ran: reload_print() would only note a cleanup of a hidden preview, so the flag stays for
+    // the next entry, which posts this again.
+    if (p->preview == nullptr || !p->preview->IsShown() || !p->preview->take_toolpaths_released())
         return;
     // Entering the preview loads the print again by itself (set_current_panel -> do_reslice), except for an imported
     // G-code, which is not sliced and so is not reloaded on entry: its freed toolpaths are rebuilt from the kept result.
