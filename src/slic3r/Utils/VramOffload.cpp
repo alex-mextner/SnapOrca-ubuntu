@@ -101,6 +101,24 @@ std::optional<unsigned long long> process_start_ticks(pid_t pid)
     return parse_stat_start_ticks(line);
 }
 
+pid_t own_pid()
+{
+    // /proc/self is this process as the /proc mount sees it. In a pid namespace that keeps the host's /proc (the
+    // launcher-path bubblewrap sandbox: --unshare-pid with the host /proc bound in) getpid() is a namespace-local number
+    // under which /proc holds an unrelated process, while /proc/self and NVML, the daemons and systemd all use the host's.
+    std::error_code ec;
+    const fs::path  target = fs::read_symlink("/proc/self", ec);
+    if (!ec) {
+        // Kept in a named string: strtol's end pointer points into it.
+        const std::string name  = target.filename().string();
+        char*             end   = nullptr;
+        const long        value = std::strtol(name.c_str(), &end, 10);
+        if (end != nullptr && end != name.c_str() && *end == '\0' && value > 0)
+            return static_cast<pid_t>(value);
+    }
+    return ::getpid();
+}
+
 bool process_alive(pid_t pid, unsigned long long start_ticks)
 {
     const auto current = process_start_ticks(pid);
@@ -396,10 +414,15 @@ std::optional<std::size_t> choose_render_gpu(const std::vector<GpuSnapshot>& gpu
         }
     }
     // A graphics context is the render path itself; a compute context only a fallback. At either tier exactly one GPU may
-    // match: with several, the order of enumeration would decide and the wrong GPU's free memory would be judged.
-    if (!graphics_matches.empty())
+    // match: with several, the order of enumeration would decide and the wrong GPU's free memory would be judged. A match
+    // is trusted only when every GPU's graphics list is known: otherwise the GPU that draws may be one whose list is
+    // missing, and the match elsewhere (a secondary or compute context) would be the wrong GPU.
+    const bool graphics_everywhere = std::all_of(gpus.begin(), gpus.end(), [](const GpuSnapshot& gpu) { return gpu.graphics_known; });
+    if (!graphics_matches.empty() && graphics_everywhere)
         return graphics_matches.size() == 1 ? std::optional<std::size_t>(graphics_matches.front()) : std::nullopt;
-    if (!compute_matches.empty())
+    // The compute fallback also needs every GPU's compute list: an unreadable one may list Orca as well.
+    const bool compute_everywhere = std::all_of(gpus.begin(), gpus.end(), [](const GpuSnapshot& gpu) { return gpu.readable; });
+    if (!compute_matches.empty() && graphics_everywhere && compute_everywhere && graphics_matches.empty())
         return compute_matches.size() == 1 ? std::optional<std::size_t>(compute_matches.front()) : std::nullopt;
     if (gpus.size() == 1)
         return 0;
@@ -461,24 +484,31 @@ std::optional<GpuSnapshot> probe_gpu(const char* library_name, std::string* why,
     std::string              reason = "NVML query failed";
     unsigned int             count  = 0;
     if (device_count(&count) == NVML_SUCCESS) {
-        bool ok = true;
-        for (unsigned int index = 0; index < count && ok; ++index) {
+        for (unsigned int index = 0; index < count; ++index) {
             NvmlDevice                   device = nullptr;
             NvmlMemory                   memory{};
             std::vector<NvmlProcessInfo> infos;
-            if (handle_by_index(index, &device) != NVML_SUCCESS || memory_info(device, &memory) != NVML_SUCCESS) {
-                ok = false;
-                break;
+            GpuSnapshot                  gpu;
+            gpu.index = index;
+            // Whether this GPU draws for the process is learned first and apart from the memory and compute queries: a GPU
+            // that cannot otherwise be read must still be recognised as the one Orca renders on (and then refused), not
+            // be mistaken for another one that merely lists Orca as a compute client.
+            const bool have_device = handle_by_index(index, &device) == NVML_SUCCESS;
+            if (have_device && graphics_processes != nullptr && list_processes(graphics_processes, device, infos)) {
+                gpu.graphics_known = true;
+                for (const NvmlProcessInfo& info : infos)
+                    gpu.graphics_pids.push_back(info.pid);
             }
-            GpuSnapshot gpu;
-            gpu.index       = index;
+            // A GPU that cannot be read (lost, no permission, not supported) is kept as an unreadable entry: it counts as
+            // a GPU, so "the only one" does not apply, but it can never be the answer, and the others are still judged.
+            if (!have_device || memory_info(device, &memory) != NVML_SUCCESS || !list_processes(compute_processes, device, infos)) {
+                gpu.readable = false;
+                reason       = "an NVML query failed";
+                gpus.push_back(std::move(gpu));
+                continue;
+            }
             gpu.total_bytes = memory.total;
             gpu.free_bytes  = memory.free;
-            if (!list_processes(compute_processes, device, infos)) {
-                reason = "nvmlDeviceGetComputeRunningProcesses_v3 failed";
-                ok     = false;
-                break;
-            }
             for (const NvmlProcessInfo& info : infos) {
                 GpuProcess process;
                 process.pid = info.pid;
@@ -486,22 +516,19 @@ std::optional<GpuSnapshot> probe_gpu(const char* library_name, std::string* why,
                     process.used_bytes = info.usedGpuMemory;
                 gpu.processes.push_back(process);
             }
-            // A failing graphics list only means this GPU cannot be matched by it.
-            if (graphics_processes != nullptr && list_processes(graphics_processes, device, infos))
-                for (const NvmlProcessInfo& info : infos)
-                    gpu.graphics_pids.push_back(info.pid);
             gpus.push_back(std::move(gpu));
         }
-        if (!ok)
-            gpus.clear();
     }
     shutdown();
 
-    if (gpus.empty())
+    // Nothing readable at all: the NVML failure is the reason, not the ambiguity that several unreadable GPUs leave.
+    if (std::none_of(gpus.begin(), gpus.end(), [](const GpuSnapshot& gpu) { return gpu.readable; }))
         return fail(reason);
     const auto chosen = choose_render_gpu(gpus, self_pid);
     if (!chosen)
-        return fail("several GPUs and none lists this process as a graphics client: cannot tell which one draws the preview");
+        return fail("several GPUs and the one that draws the preview cannot be told with certainty (no unique match, or a GPU's graphics list is unknown)");
+    if (!gpus[*chosen].readable)
+        return fail("the GPU this process draws on could not be read through NVML");
     return gpus[*chosen];
 }
 
@@ -635,7 +662,7 @@ std::optional<RestoreState> read_state_file(const fs::path& file)
 
 std::shared_ptr<Coordinator> make_default_coordinator()
 {
-    const pid_t pid = ::getpid();
+    const pid_t pid = own_pid();
     Coordinator::Config config;
     config.pid             = pid;
     config.start           = process_start_ticks(pid).value_or(0);
@@ -852,8 +879,10 @@ int run_restore_watch(const fs::path& state_file)
         return 0;
     std::error_code ec;
     const fs::path  ready = restorer_ready_file(state_file);
-    // Handshake with ensure_restorer_unit(): the state file is read, the wait for the holder begins.
-    {
+    // Handshake with ensure_restorer_unit(): the state file is read and the holder is seen alive, the wait for it begins.
+    // A holder this helper cannot see (another pid namespace, a start time that does not match) is "already dead": no
+    // marker, so no offload is made on the strength of a watcher that is about to restore and leave.
+    if (process_alive(static_cast<pid_t>(initial->orca_pid), initial->orca_start)) {
         std::ofstream marker(ready);
         marker << ::getpid() << '\n';
     }

@@ -6,6 +6,11 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         VramOffload_test.cpp
         ${PROJECT_SOURCE_DIR}/src/slic3r/Utils/VramOffload.cpp)
     target_include_directories(vram_offload_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # A stand-in for libnvidia-ml.so.1 (fake_nvml.cpp) that the probe tests load by path.
+    add_library(vram_fake_nvml SHARED fake_nvml.cpp)
+    set_property(TARGET vram_fake_nvml PROPERTY FOLDER "tests")
+    add_dependencies(vram_offload_tests vram_fake_nvml)
+    target_compile_definitions(vram_offload_tests PRIVATE FAKE_NVML_PATH="$<TARGET_FILE:vram_fake_nvml>")
     target_link_libraries(vram_offload_tests PRIVATE Catch2::Catch2WithMain nlohmann_json Threads::Threads ${CMAKE_DL_LIBS})
     set_property(TARGET vram_offload_tests PROPERTY FOLDER "tests")
     catch_discover_tests(vram_offload_tests TEST_PREFIX "slic3rutils: vram_offload: " EXTRA_ARGS ${CATCH_EXTRA_ARGS})

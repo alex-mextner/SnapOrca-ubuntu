@@ -753,6 +753,9 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
             //BBS: add m_loaded_print logic
             //m_loaded = true;
             m_loaded_print = print;
+            // Loaded again: whatever a release freed is rebuilt (a toolpath-less load is picked up by the deferral's reload),
+            // so a flag left from before must not make a later, unrelated load run twice.
+            m_toolpaths_released = false;
         }
         else if (wxGetApp().is_editor()) {
             // Load the initial preview based on slices, not the final G-code.
