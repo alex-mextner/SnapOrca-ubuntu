@@ -31,7 +31,14 @@ string(SHA256 _destination_lock_key "${DST}")
 file(LOCK "${_lock_root}/snapmaker-profiles-source-${_source_lock_key}.lock" GUARD PROCESS TIMEOUT 300)
 file(LOCK "${_lock_root}/snapmaker-profiles-sync-${_destination_lock_key}.lock" GUARD PROCESS TIMEOUT 300)
 
-find_package(Git REQUIRED)
+# A tree without a root .git (the checkout scripts/ubuntu2604/server-build.sh rsyncs to the build server, a source
+# tarball) cannot run git: it carries the submodule files, which are used as they are. Whoever copies such a tree has
+# to populate the submodule at the recorded commit first (server-build.sh does).
+set(_has_git FALSE)
+if(EXISTS "${_repository}/.git")
+    set(_has_git TRUE)
+    find_package(Git REQUIRED)
+endif()
 function(profiles_git operation output)
     execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${_repository}" ${ARGN}
         OUTPUT_VARIABLE _stdout ERROR_VARIABLE _stderr RESULT_VARIABLE _result
@@ -42,9 +49,11 @@ function(profiles_git operation output)
     set(${output} "${_stdout}" PARENT_SCOPE)
 endfunction()
 
-# Initialize missing submodules and fetch missing commits, without following the remote branch tip.
-profiles_git(sync _git_output submodule sync -- "${_sub_path}")
-profiles_git(update _git_output submodule update --init --checkout --recursive -- "${_sub_path}")
+if(_has_git)
+    # Initialize missing submodules and fetch missing commits, without following the remote branch tip.
+    profiles_git(sync _git_output submodule sync -- "${_sub_path}")
+    profiles_git(update _git_output submodule update --init --checkout --recursive -- "${_sub_path}")
+endif()
 
 if(NOT EXISTS "${SUB}/Snapmaker.json")
     message(FATAL_ERROR "Missing ${SUB}/Snapmaker.json")
@@ -84,14 +93,16 @@ foreach(_file IN LISTS _expected)
     configure_file("${SUB}/${_file}" "${DST}/${_file}" COPYONLY)
 endforeach()
 
-# Report and record the revision only when it changes.
-profiles_git(revision _sha -C "${SUB}" rev-parse HEAD)
-set(_previous "")
-if(EXISTS "${VERSION_STAMP}")
-    file(READ "${VERSION_STAMP}" _previous)
-    string(STRIP "${_previous}" _previous)
-endif()
-if(NOT _sha STREQUAL _previous)
-    message(STATUS "Snapmaker profiles: submodule revision ${_sha}")
-    file(WRITE "${VERSION_STAMP}" "${_sha}\n")
+# Report and record the revision only when it changes. A tree without .git has no revision to report.
+if(_has_git)
+    profiles_git(revision _sha -C "${SUB}" rev-parse HEAD)
+    set(_previous "")
+    if(EXISTS "${VERSION_STAMP}")
+        file(READ "${VERSION_STAMP}" _previous)
+        string(STRIP "${_previous}" _previous)
+    endif()
+    if(NOT _sha STREQUAL _previous)
+        message(STATUS "Snapmaker profiles: submodule revision ${_sha}")
+        file(WRITE "${VERSION_STAMP}" "${_sha}\n")
+    endif()
 endif()
