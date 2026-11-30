@@ -306,10 +306,10 @@ The app runs as a transient user service with `RuntimeMaxSec` of 1800 s by defau
 scripts/flatten_profile.py -o /tmp/u1 \
     --machine "Snapmaker U1 (0.4 nozzle)" \
     --process "0.20mm Standard @Snapmaker U1 (0.4 nozzle)" \
-    --filament "Snapmaker PLA Basic @U1"
+    --filament "Snapmaker PLA Basic @U1 0.4 nozzle"
 build/package/snapmaker-orca --slice 0 --outputdir out --export-3mf out.3mf \
     --load-settings "/tmp/u1/machine-Snapmaker U1 (0.4 nozzle).json;/tmp/u1/process-0.20mm Standard @Snapmaker U1 (0.4 nozzle).json" \
-    --load-filaments "/tmp/u1/filament-Snapmaker PLA Basic @U1.json" model.stl
+    --load-filaments "/tmp/u1/filament-Snapmaker PLA Basic @U1 0.4 nozzle.json" model.stl
 ```
 
 The CLI skips plate thumbnails on Linux: it renders them through an OSMesa context, and the bundled GLEW cannot initialize on one (even with `libosmesa6` installed). G-code and 3MF are otherwise complete. If the printer screen needs a preview image, slice in the GUI, which renders thumbnails with the regular OpenGL context.

@@ -10,7 +10,7 @@ writes self-contained presets.
   scripts/flatten_profile.py -o /tmp/u1 \
       --machine "Snapmaker U1 (0.4 nozzle)" \
       --process "0.20mm Standard @Snapmaker U1 (0.4 nozzle)" \
-      --filament "Snapmaker PLA Basic @U1"
+      --filament "Snapmaker PLA Basic @U1 0.4 nozzle"
 
 prints the written paths; pass them to --load-settings "machine;process" and --load-filaments.
 """

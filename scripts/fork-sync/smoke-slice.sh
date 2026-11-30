@@ -20,10 +20,10 @@ smoke=$(mktemp -d)
 scripts/flatten_profile.py -o "$smoke/profiles" \
     --machine "Snapmaker U1 (0.4 nozzle)" \
     --process "0.20mm Standard @Snapmaker U1 (0.4 nozzle)" \
-    --filament "Snapmaker PLA Basic @U1" >/dev/null
+    --filament "Snapmaker PLA Basic @U1 0.4 nozzle" >/dev/null
 "$appimage" --appimage-extract-and-run --datadir "$smoke/data" --slice 0 --outputdir "$smoke/out" \
     --load-settings "$smoke/profiles/machine-Snapmaker U1 (0.4 nozzle).json;$smoke/profiles/process-0.20mm Standard @Snapmaker U1 (0.4 nozzle).json" \
-    --load-filaments "$smoke/profiles/filament-Snapmaker PLA Basic @U1.json" \
+    --load-filaments "$smoke/profiles/filament-Snapmaker PLA Basic @U1 0.4 nozzle.json" \
     tests/data/20mm_cube.obj >"$smoke/slice.log" 2>&1 || { echo "smoke slice crashed, see $smoke/slice.log" >&2; exit 13; }
 python3 - "$smoke/out" <<'EOF' || { echo "smoke slice produced no valid G-code, see $smoke" >&2; exit 13; }
 import json, pathlib, sys
