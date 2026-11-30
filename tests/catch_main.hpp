@@ -20,6 +20,8 @@
 
 #include "libslic3r/Utils.hpp"
 
+#include <boost/filesystem.hpp>
+
 // Test-runtime bootstrap, injected into every test TU via the -include of
 // this header. Two separate mechanisms with opposite timing requirements:
 //
@@ -36,7 +38,7 @@
 //    This is safe to do early: set_logging_level() only writes a trivially
 //    constructible severity variable and the boost::log core singleton.
 //
-// 2. resources_dir() — must be set AFTER static init. g_resources_dir is a
+// 2. resources_dir() and temporary_dir() — must be set AFTER static init. g_resources_dir is a
 //    non-trivial std::string in libslic3r; assigning it from a prioritised
 //    constructor happens before its own constructor runs (formally UB; in
 //    practice the value is wiped — verified in lldb: set succeeds at
@@ -75,7 +77,22 @@ struct TestFrameworkBootstrap : Catch::EventListenerBase {
     void testRunStarting(Catch::TestRunInfo const&) override
     {
         Slic3r::set_resources_dir(TEST_RESOURCES_DIR);
+        // The GUI and the command line slicer point temporary_dir() at the system temp dir. Left empty, Model::get_backup_path()
+        // roots the backup of a loaded project at /snapmaker_orca_model, which a non-root user cannot create: loading a
+        // project 3mf then drops its embedded settings. A directory of its own keeps the backups out of the shared temp dir.
+        m_temporary_dir = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("orca-tests-%%%%-%%%%");
+        boost::filesystem::create_directories(m_temporary_dir);
+        Slic3r::set_temporary_dir(m_temporary_dir.string());
     }
+
+    void testRunEnded(Catch::TestRunStats const&) override
+    {
+        boost::system::error_code error;
+        boost::filesystem::remove_all(m_temporary_dir, error);
+    }
+
+private:
+    boost::filesystem::path m_temporary_dir;
 };
 } // namespace
 
