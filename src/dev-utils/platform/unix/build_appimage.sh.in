@@ -44,6 +44,10 @@ fi
 cp "${META_SRC}" usr/share/metainfo/io.github.Snapmaker.Snapmaker_Orca.metainfo.xml
 cp "${META_SRC}" usr/share/metainfo/io.github.Snapmaker.Snapmaker_Orca.appdata.xml
 
+# appimagetool refuses an AppDir with owner-only files (a checkout or package made under umask 077), and such an
+# AppImage would not start for another user: make the whole tree readable, the files made above included.
+chmod -R a+rX .
+
 export ARCH=$(uname -m)
 
 # Write into cwd (package_appimage); build_linux_image.sh moves it to the CMake build dir.
