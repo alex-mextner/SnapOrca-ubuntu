@@ -8,6 +8,7 @@ add_executable(${_TEST_NAME}_tests
 	test_clipper_offset.cpp
 	test_clipper_utils.cpp
 	test_config.cpp
+	test_crash_diagnostics.cpp
 	test_custom_gcode.cpp
 	test_gcode_layer_count.cpp
 	test_elephant_foot_compensation.cpp
@@ -24,9 +25,11 @@ add_executable(${_TEST_NAME}_tests
 	test_profile_load_util.cpp
 	test_mutable_polygon.cpp
 	test_mutable_priority_queue.cpp
+	test_step.cpp
 	test_stl.cpp
 	test_fill_spacing_zero.cpp
 	test_meshboolean.cpp
+	test_model_object_repair.cpp
 	test_marchingsquares.cpp
 	test_timeutils.cpp
 	test_tree_support_wall.cpp

@@ -38,6 +38,7 @@
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/Utils/Http.hpp"
+#include "slic3r/Utils/PresetStagingValidation.hpp"
 #include "slic3r/Config/Version.hpp"
 #include "slic3r/Config/Snapshot.hpp"
 #include "slic3r/GUI/MarkdownTip.hpp"
@@ -55,6 +56,7 @@ using Slic3r::GUI::Config::SnapshotDB;
 // FIXME: Incompat bundle resolution doesn't deal with inherited user presets
 
 namespace Slic3r {
+
 namespace {
 
 // While profile `MsgUpdateConfig` is shown, nested profile checks are suppressed.
@@ -153,31 +155,13 @@ struct Update
 	{
 	    if (is_directory) {
             auto validate_staging = [this](const fs::path &staging) -> bool {
-                // resources/printers is a flat directory, not a vendor preset bundle.
-                // Its staging only needs the version marker checked below.
-                if (vendor == PRINTER_CONFIG_RESOURCE) {
-                    if (!fs::exists(staging / "version.txt")) {
-                        BOOST_LOG_TRIVIAL(error) << "Printer config staging is missing version.txt";
-                        return false;
-                    }
-                    return true;
-                }
+                // resources/printers is a flat directory, not a vendor preset bundle (machine images and gcode):
+                // its staging only needs the version marker.
+                if (vendor == PRINTER_CONFIG_RESOURCE)
+                    return validate_printers_resource_staging(staging);
                 if (vendor.empty())
                     return true;
-
-                const bool has_preset_tree = fs::exists(staging / PRESET_PRINTER_NAME) || fs::exists(staging / PRESET_FILAMENT_NAME) ||
-                                             fs::exists(staging / PRESET_PRINT_NAME);
-                if (!has_preset_tree) {
-                    BOOST_LOG_TRIVIAL(error) << Slic3r::format("Profile staging for %1% is missing preset subdirectories", vendor);
-                    return false;
-                }
-
-                const fs::path vendor_json = target.parent_path() / (vendor + ".json");
-                if (!fs::exists(vendor_json)) {
-                    BOOST_LOG_TRIVIAL(error) << Slic3r::format("Profile staging: %1%.json is not installed yet", vendor);
-                    return false;
-                }
-                return true;
+                return validate_vendor_profile_staging(staging, target.parent_path(), vendor);
             };
             return atomic_replace_directory(source, target, file_filter, validate_staging);
         }

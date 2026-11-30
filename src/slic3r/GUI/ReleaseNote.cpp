@@ -1,4 +1,5 @@
 #include "ReleaseNote.hpp"
+#include "AppImageUpdater.hpp"
 #include "I18N.hpp"
 
 #include "libslic3r/Utils.hpp"
@@ -334,10 +335,15 @@ UpdateVersionDialog::UpdateVersionDialog(wxWindow *parent)
     m_button_download->SetCursor(wxCURSOR_HAND);
 
     m_button_download->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
-        // Open the download page directly and destroy the dialog: Hide() on macOS
-        // leaves a blank zombie window.
-        wxLaunchDefaultBrowser(getUrl());
+        // Destroy the dialog (Hide() on macOS leaves a blank zombie window) and then install the update:
+        // in place for a Linux AppImage, otherwise download_update() opens the download page in the browser.
+        // The install runs after this handler returns, because the destroyed dialog owns the handler.
+        const std::string url = getUrl();
         wxGetApp().destroy_update_dialog();
+        wxGetApp().CallAfter([url]() {
+            if (wxGetApp().download_update(url) == AppImageUpdateResult::RestartRequested)
+                wxGetApp().mainframe->Close();
+        });
     });
 
     m_button_skip_version = new Button(this, _L("Skip this Version"));
@@ -534,7 +540,11 @@ void UpdateVersionDialog::update_version_info(wxString release_note, wxString ve
     else {
         m_simplebook_release_note->SetMaxSize(wxSize(FromDIP(560), FromDIP(430)));
         m_simplebook_release_note->SetSelection(0);
-        m_text_up_info->SetLabel(wxString::Format(_L("Click to download new version in default browser: %s"), version));
+        // A Linux AppImage installs the update in place (AppImageUpdater) instead of opening the browser.
+        const bool in_place = appimage_can_self_update();
+        m_text_up_info->SetLabel(wxString::Format(in_place ? _L("Click Download to install the new version: %s") :
+                                                             _L("Click to download new version in default browser: %s"),
+                                                  version));
         wxBoxSizer* sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
         auto        m_staticText_release_note = new ::Label(m_scrollwindows_release_note, release_note, LB_AUTO_WRAP);
         m_staticText_release_note->SetMinSize(wxSize(FromDIP(560), -1));

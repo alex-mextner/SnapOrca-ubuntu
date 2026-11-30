@@ -147,7 +147,6 @@
 #include "ConfigWizard.hpp"
 #include "../Utils/ASCIIFolding.hpp"
 #include "../Utils/ColorSpaceConvert.hpp"
-#include "../Utils/FixModelByWin10.hpp"
 #include "../Utils/UndoRedo.hpp"
 #include "../Utils/PresetUpdater.hpp"
 #include "../Utils/Process.hpp"
@@ -10607,7 +10606,7 @@ struct Plater::priv
     bool can_split_to_volumes() const;
     bool can_arrange() const;
     bool can_layers_editing() const;
-    bool can_fix_through_netfabb() const;
+    bool can_fix_through_cgal() const;
     bool can_simplify() const;
     bool can_smooth_mesh() const;
     bool can_set_instance_to_object() const;
@@ -13246,10 +13245,10 @@ void Plater::priv::reset(bool apply_presets_change)
             prev_result->lines_ends.shrink_to_fit();
         }
     }
-    // Reset the skip flag so a newly loaded project renders normally.
+    // Reset the memory-warning skip so a newly loaded project renders normally.
     // Without this, the flag from a previous heavy-slice session persists
-    // and makes even small models show an empty preview.
-    preview->set_skip_toolpath_preview(false);
+    // and makes even small models show an empty preview. A GL loss skip ends with the recovery only.
+    preview->set_skip_toolpath_preview(Preview::SkipToolpaths::MemoryWarning, false);
 
     view3D->get_canvas3d()->reset_sequential_print_clearance();
 
@@ -16077,10 +16076,10 @@ void Plater::priv::on_object_select(SimpleEvent& evt)
     selection_changed(renderCanvas);
 }
 
-//BBS: repair model through netfabb
+//BBS: repair model through cgal
 void Plater::priv::on_repair_model(wxCommandEvent &event)
 {
-    wxGetApp().obj_list()->fix_through_netfabb();
+    wxGetApp().obj_list()->fix_through_cgal();
 }
 
 bool Plater::priv::confirm_auto_generated_gradients(wxWindow *parent, size_t num_physical)
@@ -17000,15 +16999,15 @@ bool Plater::priv::can_delete_plate() const
     return q->get_partplate_list().get_plate_count() > 1 && !is_slicing_in_progress();
 }
 
-bool Plater::priv::can_fix_through_netfabb() const
+bool Plater::priv::can_fix_through_cgal() const
 {
     std::vector<int> obj_idxs, vol_idxs;
     sidebar->obj_list()->get_selection_indexes(obj_idxs, vol_idxs);
 
-#if FIX_THROUGH_NETFABB_ALWAYS
+#if FIX_THROUGH_CGAL_ALWAYS
     // Fixing always.
     return ! obj_idxs.empty() || ! vol_idxs.empty();
-#else // FIX_THROUGH_NETFABB_ALWAYS
+#else // FIX_THROUGH_CGAL_ALWAYS
     // Fixing only if the model is not manifold.
     if (vol_idxs.empty()) {
         for (auto obj_idx : obj_idxs)
@@ -17022,7 +17021,7 @@ bool Plater::priv::can_fix_through_netfabb() const
         if (model.objects[obj_idx]->get_repaired_errors_count(vol_idx) > 0)
             return true;
     return false;
-#endif // FIX_THROUGH_NETFABB_ALWAYS
+#endif // FIX_THROUGH_CGAL_ALWAYS
 }
 
 bool Plater::priv::can_simplify() const
@@ -19346,7 +19345,15 @@ void Plater::load_gcode(const wxString& filename)
     //p->preview->get_canvas3d()->zoom_to_gcode();
     p->preview->get_canvas3d()->zoom_to_plate(0);
 
-    if (p->preview->get_canvas3d()->get_gcode_layers_zs().empty()) {
+    // The preview's layers are filled by its GL load, which a lost preview skips until the context binds again. The
+    // file is then judged by what the layers are made of (GCodeViewer::extract_layer_metadata()): extrusion moves or
+    // spiral vase layers. Recovery loads the preview itself (on_gl_context_recovered()).
+    const bool has_layers = p->preview->get_canvas3d()->is_gl_lost() ?
+        !current_result->spiral_vase_layers.empty() ||
+            std::any_of(current_result->moves.begin(), current_result->moves.end(),
+                        [](const GCodeProcessorResult::MoveVertex& move) { return move.type == EMoveType::Extrude; }) :
+        !p->preview->get_canvas3d()->get_gcode_layers_zs().empty();
+    if (!has_layers) {
         MessageDialog(this, _L("The selected file") + ":\n" + filename + "\n" + _L("does not contain valid G-code."),
             wxString(GCODEVIEWER_APP_NAME) + " - " + _L("Error occurs while loading G-code file"), wxCLOSE | wxICON_WARNING | wxCENTRE).ShowModal();
         set_project_filename(DEFAULT_PROJECT_NAME);
@@ -19383,6 +19390,63 @@ void Plater::refresh_print()
     p->preview->refresh_print();
 }
 
+void Plater::on_gl_context_lost()
+{
+    if (p->preview == nullptr)
+        return;
+
+    // Later loads of the preview keep the toolpath vertex buffers off the GPU, like after the low-memory dialog, until
+    // the context binds again.
+    p->preview->set_skip_toolpath_preview(Preview::SkipToolpaths::GLContextLost, true);
+
+    GLCanvas3D* preview_canvas = p->preview->get_canvas3d();
+    if (preview_canvas == nullptr || !preview_canvas->get_gcode_viewer().has_data())
+        return;
+
+    // The toolpath buffers live in the context shared by all canvases: free them through whichever canvas still binds
+    // it. With none, the buffer names are kept and deleted by the next successful bind (delete_gl_buffers()).
+    GLCanvas3D* binders[] = {preview_canvas, p->view3D != nullptr ? p->view3D->get_canvas3d() : nullptr,
+                             p->assemble_view != nullptr ? p->assemble_view->get_canvas3d() : nullptr};
+    bool        bound     = false;
+    for (GLCanvas3D* canvas : binders) {
+        if (canvas != nullptr && canvas->make_current_for_gl_release()) {
+            bound = true;
+            break;
+        }
+    }
+    preview_canvas->reset_gcode_toolpaths();
+    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": GL context lost, "
+                               << (bound ? "freed the toolpath GPU buffers" : "no canvas binds the context, the toolpath GPU buffers are freed by the next bind")
+                               << ", later previews skip them";
+}
+
+void Plater::on_gl_context_recovered(GLCanvas3D& canvas)
+{
+    const bool is_preview = p->preview != nullptr && &canvas == p->preview->get_canvas3d();
+    if (!is_preview) {
+        canvas.reload_scene(true, true);
+        // Thumbnails were left empty while the canvas was lost (GLCanvas3D::render_thumbnail()).
+        if (&canvas == get_view3D_canvas3D())
+            update_all_plate_thumbnails();
+    }
+    // The reload or the thumbnails can lose the canvas again (on_gl_context_lost() already ran): keep the loss' skip and
+    // leave the reload to the next recovery.
+    if (canvas.is_gl_lost()) {
+        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": GL context lost again while reloading the canvas";
+        flush_logs();
+        return;
+    }
+    const bool toolpaths_off = p->preview->skips_toolpath_preview(Preview::SkipToolpaths::GLContextLost);
+    if (is_preview || toolpaths_off) {
+        // Only the loss' own skip ends here: one the low-memory dialog asked for stays until the next slice.
+        p->preview->set_skip_toolpath_preview(Preview::SkipToolpaths::GLContextLost, false);
+        // Also forgets the loaded print, which a load skipped while lost would otherwise pass for loaded.
+        reload_gcode_preview();
+    }
+    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": GL context recovered, reloaded the canvas";
+    flush_logs(); // see GLCanvas3D::_on_gl_bind_failed()
+}
+
 // BBS
 wxString Plater::get_project_name()
 {
@@ -19391,7 +19455,10 @@ wxString Plater::get_project_name()
 
 void Plater::update_all_plate_thumbnails(bool force_update)
 {
-    get_view3D_canvas3D()->make_current_for_postinit();
+    GLCanvas3D* view3D_canvas = get_view3D_canvas3D();
+    // the thumbnails are rendered through this canvas
+    if (!view3D_canvas->make_current_for_gl_work())
+        return;
     bool rendered = false;
     for (int i = 0; i < get_partplate_list().get_plate_count(); i++) {
         PartPlate* plate = get_partplate_list().get_plate(i);
@@ -21501,7 +21568,8 @@ bool Plater::reslice()
     // Runtime memory guard: register a callback that fires DURING slicing
     // when available physical memory drops below the threshold (PrintBase.hpp).
     // The guard checks every 500ms at the 138 throw_if_canceled() checkpoints.
-    p->preview->set_skip_toolpath_preview(false);
+    // A new slice decides the memory-warning skip afresh; a GL loss skip ends with the recovery only.
+    p->preview->set_skip_toolpath_preview(Preview::SkipToolpaths::MemoryWarning, false);
     if (printer_technology() == ptFFF) {
         Print* print_ptr = p->background_process.fff_print();
         if (print_ptr) {
@@ -21538,12 +21606,12 @@ bool Plater::reslice()
                     if (result) {
                         // Skip toolpath preview to reduce memory usage on
                         // the subsequent load_toolpaths / load_shells phase.
-                        this->p->preview->set_skip_toolpath_preview(true);
+                        this->p->preview->set_skip_toolpath_preview(Preview::SkipToolpaths::MemoryWarning, true);
                     } else {
                         // User chose to cancel: aggressively free the partial
                         // slicing data to reclaim memory before the preview
                         // page loads any rendering buffers.
-                        this->p->preview->set_skip_toolpath_preview(true);
+                        this->p->preview->set_skip_toolpath_preview(Preview::SkipToolpaths::MemoryWarning, true);
                         GCodeProcessorResult* gcode_res = this->p->preview->get_gcode_result();
                         if (gcode_res != nullptr) {
                             gcode_res->moves.clear();
@@ -24776,15 +24844,13 @@ void Plater::show_object_info()
     int non_manifold_edges = 0;
     auto mesh_errors = p->sidebar->obj_list()->get_mesh_errors_info(&info_manifold, &non_manifold_edges);
 
-    #ifndef __WINDOWS__
-    if (non_manifold_edges > 0) {
-        info_manifold += into_u8("\n" + _L("Tips:") + "\n" +_L("\"Fix Model\" feature is currently only on Windows. Please repair the model on Snapmaker Orca(windows) or CAD softwares."));
-    }
-    #endif //APPLE & LINUX
+        if (non_manifold_edges > 0) {
+            info_manifold += into_u8("\n" + _L("Tips:") + "\n" + _L("Use \"Fix Model\" to repair the mesh."));
+        }
 
     info_manifold = "<Error>" + info_manifold + "</Error>";
     info_text += into_u8(info_manifold);
-    notify_manager->bbl_show_objectsinfo_notification(info_text, is_windows10()&&(non_manifold_edges > 0), !(p->current_panel == p->view3D));
+    notify_manager->bbl_show_objectsinfo_notification(info_text, non_manifold_edges > 0, !(p->current_panel == p->view3D));
 }
 
 bool Plater::show_publish_dialog(bool show)
@@ -24943,7 +25009,7 @@ bool Plater::can_delete_plate() const { return p->can_delete_plate(); }
 bool Plater::can_increase_instances() const { return p->can_increase_instances(); }
 bool Plater::can_decrease_instances() const { return p->can_decrease_instances(); }
 bool Plater::can_set_instance_to_object() const { return p->can_set_instance_to_object(); }
-bool Plater::can_fix_through_netfabb() const { return p->can_fix_through_netfabb(); }
+bool Plater::can_fix_through_cgal() const { return p->can_fix_through_cgal(); }
 bool Plater::can_simplify() const { return p->can_simplify(); }
 bool Plater::can_smooth_mesh() const { return p->can_smooth_mesh(); }
 bool Plater::can_split_to_objects() const { return p->can_split_to_objects(); }

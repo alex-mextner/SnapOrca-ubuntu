@@ -79,6 +79,7 @@
 #include <openssl/evp.h>
 
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/CrashDiagnostics.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/I18N.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -94,6 +95,7 @@
 #include "Plater.hpp"
 #include "GLCanvas3D.hpp"
 #include "GeneratedConfig.hpp"
+#include "GitCommitHash.hpp"
 
 #include "../Utils/PresetUpdater.hpp"
 #include "../Utils/PrintHost.hpp"
@@ -134,6 +136,7 @@
 #include "WebDownPluginDlg.hpp"
 #include "WebGuideDialog.hpp"
 #include "ReleaseNote.hpp"
+#include "AppImageUpdater.hpp"
 #include "PrivacyUpdateDialog.hpp"
 #include "ModelMall.hpp"
 #include "HintNotification.hpp"
@@ -1098,6 +1101,10 @@ void GUI_App::post_init()
         }
         else {
             BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << "Found glcontext not ready, postpone the init";
+            // The bind failed with an X error (graphics memory exhausted): render() retries it and initializes the
+            // canvas once it works, which it cannot do while rendering stays disabled.
+            if (plater_->canvas3D()->is_gl_lost())
+                plater_->canvas3D()->enable_render(true);
         }
 //#endif
         // A URL open already in flight loads its own project and has already selected the 3D
@@ -2242,6 +2249,8 @@ void GUI_App::init_app_config()
 #else
     set_log_path_and_level(log_filename, 3);
 #endif
+    // Right after the log file exists, so that a later crash leaves its cause in that file.
+    install_crash_log_handlers(current_log_file_path());
 
     //BBS: remove GCodeViewer as seperate APP logic
 	if (!app_config)
@@ -2795,6 +2804,20 @@ bool GUI_App::on_init_inner()
         Bind(EVT_ENTER_FORCE_UPGRADE, [this](const wxCommandEvent& evt) {
                 if (m_is_closing)
                     return;
+                // A webview's AddScriptMessageHandler waits in a nested event loop (RunScriptSync).
+                // Showing the modal here would run the whole flow, including closing the main frame,
+                // inside that wait, which then touches its destroyed view: retry once it returned.
+                // A timer, not CallAfter: re-posting from pending-event processing would spin there
+                // without ever returning to the loop that lets the script finish.
+                if (is_adding_script_handler()) {
+                    static wxTimer* retry = nullptr; // never freed: only ever started from here
+                    if (retry == nullptr) {
+                        retry = new wxTimer(this);
+                        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { QueueEvent(new wxCommandEvent(EVT_ENTER_FORCE_UPGRADE)); }, retry->GetId());
+                    }
+                    retry->StartOnce(200);
+                    return;
+                }
                 // The upgrade payload is written to AppConfig here on the main thread;
                 // the HTTP callbacks only queue this event because AppConfig is
                 // main-thread-only data (concurrent set/save races the map walk).
@@ -2806,7 +2829,9 @@ bool GUI_App::on_init_inner()
                 wxString      version_str = wxString::FromUTF8(this->app_config->get("upgrade", "version"));
                 wxString      description_text = wxString::FromUTF8(this->app_config->get("upgrade", "description"));
                 std::string   download_url = this->app_config->get("upgrade", "url");
-                wxString tips = wxString::Format(_L("Click to download new version in default browser: %s"), version_str);
+                wxString tips = wxString::Format(appimage_can_self_update() ? _L("Click Download to install the new version: %s") :
+                                                                              _L("Click to download new version in default browser: %s"),
+                                                 version_str);
                 DownloadDialog dialog(this->mainframe,
                     tips,
                     _L("The Snapmaker Orca needs an upgrade"),
@@ -2818,7 +2843,9 @@ bool GUI_App::on_init_inner()
                 switch (result)
                 {
                  case wxID_YES:
-                     wxLaunchDefaultBrowser(download_url);
+                     // The app closes either way: a failed in-place update must not leave the user without the new version.
+                     if (wxGetApp().download_update(download_url) == AppImageUpdateResult::Failed)
+                         wxLaunchDefaultBrowser(download_url);
                      wxGetApp().mainframe->Close(true);
                      break;
                  case wxID_NO:
@@ -3091,7 +3118,7 @@ bool GUI_App::on_init_inner()
     };
 
     snap_cfg.app_version = SLIC3R_BUILD_ID;
-    snap_cfg.app_build   = GIT_COMMIT_HASH;
+    snap_cfg.app_build   = SLIC3R_GIT_COMMIT_HASH;
 #if defined(_WIN32)
     snap_cfg.platform = "Windows";
 #elif defined(__APPLE__)
@@ -4990,9 +5017,26 @@ struct VersionCheckCbScope {
 };
 } // namespace
 
+AppImageUpdateResult GUI_App::download_update(const std::string& url)
+{
+    if (m_updateDialog)
+        m_updateDialog->Hide();
+    // Linux AppImage: replace in place; elsewhere (or not replaceable): open the download in the browser.
+    const AppImageUpdateResult result =
+        appimage_self_update(mainframe, url, version_info.sha256, version_info.size, version_info.version_str);
+    if (result == AppImageUpdateResult::NotApplicable)
+        wxLaunchDefaultBrowser(url);
+    return result;
+}
+
 void GUI_App::check_new_version_sf(bool show_tips, bool by_user)
 {
     std::string update_url = app_config->get_version_upgrade_url();
+#ifdef __linux__
+    // Snapmaker's update server has no Linux builds; Linux builds follow the fork's GitHub releases.
+    if (app_config->get("orca_upgrade_url").empty())
+        update_url = ORCA_LINUX_UPDATE_URL;
+#endif
 
     AppConfig* app_config = wxGetApp().app_config;
 
@@ -5034,6 +5078,7 @@ void GUI_App::check_new_version_sf(bool show_tips, bool by_user)
             version_info.force_upgrade  = isForceUpgrade;
 
             version_info.version_str = dataObj.value("version", "");
+            const int fork_build     = dataObj.value("fork_build", 0);
             auto releaseType         = dataObj.value("release_type", "");
 
             if (releaseType != RELEASE_TYPE_STABLE)
@@ -5096,21 +5141,38 @@ void GUI_App::check_new_version_sf(bool show_tips, bool by_user)
                 reservedData2 = platformObj.value("reserved_2", "");
 
             }
+            else if (platformType == "linux")
+            {
+                fileSize         = defaultObj.value("file_size", 0);
+                fileSha256       = defaultObj.value("file_sha256", "");
+                version_info.url = defaultObj.value("file_url", "");
+            }
             else
             {
-                BOOST_LOG_TRIVIAL(warning) << "don't support linux upgrade";
+                BOOST_LOG_TRIVIAL(warning) << "unsupported update platform_type: " << platformType;
                 return;
             }
+            version_info.sha256 = fileSha256;
+            version_info.size   = fileSize > 0 ? size_t(fileSize) : 0;
 
             std::regex matcher("[0-9]+\\.[0-9]+(\\.[0-9]+)*(-[A-Za-z0-9]+)?(\\+[A-Za-z0-9]+)?");
             Semver     current_version = get_version(Snapmaker_VERSION, matcher);
 
             Semver server_version = get_version(version_info.version_str, matcher);
 
-            if (current_version >= server_version) {
+            // Fork releases of the same Snapmaker version are ordered by fork_build.
+            const bool newer = server_version > current_version ||
+                               (server_version == current_version && fork_build > ORCA_FORK_BUILD);
+            if (!newer) {
                 if(by_user)
                     this->no_new_version();
                 return;
+            }
+            if (fork_build > 0) {
+                // Keep version_str string-comparable for the "skip this version" check.
+                char build_suffix[16];
+                std::snprintf(build_suffix, sizeof(build_suffix), "+b%04d", fork_build);
+                version_info.version_str += build_suffix;
             }
 
             if (isForceUpgrade)
@@ -5147,6 +5209,12 @@ void GUI_App::defer_check_new_version_sf(bool show_tips, bool by_user)
 
 void GUI_App::request_version_from_config(bool show_tips, bool by_user)
 {
+#ifdef __linux__
+    // Snapmaker's config backend has no Linux app, and its gray-release answer must never reach fork users:
+    // Linux builds follow the fork's GitHub releases (check_new_version_sf, platform_type "linux").
+    check_new_version_sf(show_tips, by_user);
+    return;
+#endif
     std::string url = app_config->get_config_api_url();
 
     json req;
