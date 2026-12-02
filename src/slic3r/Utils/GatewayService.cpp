@@ -484,7 +484,7 @@ void GatewayService::clear_notification_handler(const std::string& method)
     notification_handlers_.erase(method);
 }
 
-std::int64_t GatewayService::request(const std::string& method, const nlohmann::json& params, RpcCallback callback)
+std::int64_t GatewayService::request(const std::string& method, const nlohmann::json& params, RpcCallback callback, std::int64_t timeout_ms)
 {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -496,17 +496,18 @@ std::int64_t GatewayService::request(const std::string& method, const nlohmann::
         }
     }
 
-    return send_request(method, params, std::move(callback));
+    return send_request(method, params, std::move(callback), timeout_ms);
 }
 
-std::int64_t GatewayService::send_request(const std::string& method, const nlohmann::json& params, RpcCallback callback)
+std::int64_t GatewayService::send_request(const std::string& method, const nlohmann::json& params, RpcCallback callback,
+                                          std::int64_t timeout_ms)
 {
     const std::int64_t id = next_request_id();
     {
         std::lock_guard<std::mutex> lock(pending_mutex_);
         pending_requests_.emplace(id, PendingRequest{std::move(callback)});
     }
-    if (!dependencies_.websocket->send(build_jsonrpc_request(id, method, params).dump())) {
+    if (!dependencies_.websocket->send(build_jsonrpc_request(id, method, params, timeout_ms).dump())) {
         complete_pending(id, {GatewayErrorCode::TransportError, "failed to queue websocket request"}, nlohmann::json::object());
         return id;
     }

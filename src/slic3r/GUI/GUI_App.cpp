@@ -99,6 +99,7 @@
 #include "../Utils/PrintHost.hpp"
 #include "../Utils/Process.hpp"
 #include "../Utils/MacDarkMode.hpp"
+#include "../Utils/GatewayAutoConnect.hpp"
 #include "../Utils/GatewayProtocol.hpp"
 #include "../Utils/GatewayService.hpp"
 #include "../Utils/GatewayDevice.hpp"
@@ -5774,6 +5775,8 @@ bool GUI_App::start_gateway_service(bool restart)
         if (preset_bundle != nullptr)
             clear_gateway_machine_slots();
         m_gateway_loaded_base_url.clear();
+        m_gateway_auto_connect_started = false;
+        m_gateway_auto_connect_retries = 0;
         register_gateway_notifications();
         const std::string locale = gateway_locale();
         BOOST_LOG_TRIVIAL(info) << "starting connection gateway with locale " << locale;
@@ -5799,6 +5802,8 @@ void GUI_App::stop_gateway_service()
     if (m_gateway_service)
         m_gateway_service->stop();
     m_gateway_service.reset();
+    if (m_gateway_auto_connect_timer != nullptr)
+        m_gateway_auto_connect_timer->Stop();
     clear_gateway_device();
 }
 
@@ -5830,8 +5835,11 @@ void GUI_App::query_gateway_current_device()
                                        m_gateway_device.connected = false;
                                        return;
                                    }
+                                   BOOST_LOG_TRIVIAL(info) << "[gateway][device-status] query.device.current: connected="
+                                                           << current_device->connected << " sn=" << current_device->serial_number;
                                    if (!current_device->connected || current_device->serial_number.empty()) {
                                        clear_gateway_device();
+                                       start_gateway_auto_connect();
                                        return;
                                    }
 
@@ -5844,6 +5852,7 @@ void GUI_App::query_gateway_current_device()
                                    m_gateway_device.connected     = true;
                                    BOOST_LOG_TRIVIAL(info)
                                        << "[gateway][device-status] current device applied, sn=" << m_gateway_device.serial_number;
+                                   record_gateway_last_device(m_gateway_device.serial_number);
 
                                    if (mainframe != nullptr && mainframe->plater() != nullptr)
                                        mainframe->plater()->sidebar().update_all_preset_comboboxes(false);
@@ -5930,6 +5939,137 @@ void GUI_App::clear_gateway_device()
         clear_gateway_machine_slots();
     if (had_slots)
         refresh_gateway_machine_slots_ui();
+}
+
+namespace {
+// The printer may not be discovered yet when the gateway reports Connected, so a failed attempt is retried a
+// couple of times. Delays are measured from the previous attempt.
+constexpr int          kGatewayAutoConnectRetryDelaysMs[] = {5000, 15000};
+// A printer that asks for approval on its own screen must not be waited on for minutes in the background.
+constexpr std::int64_t kGatewayAutoConnectTimeoutMs = 30000;
+} // namespace
+
+// Remembers the connected printer so the next start can reconnect it. The connect type comes from the gateway's
+// device list; when the list is unavailable the previous type is kept for the same printer.
+void GUI_App::record_gateway_last_device(const std::string& serial_number)
+{
+    if (app_config == nullptr || serial_number.empty())
+        return;
+    if (app_config->get("last_connected_gateway_sn") != serial_number) {
+        app_config->set("last_connected_gateway_sn", serial_number);
+        app_config->set("last_connected_gateway_type", "");
+    } else if (!app_config->get("last_connected_gateway_type").empty()) {
+        return;
+    }
+    if (!m_gateway_service)
+        return;
+    const Gateway::GatewayService* gateway = m_gateway_service.get();
+    m_gateway_service->request("query.device.list", nlohmann::json::object(),
+                               [this, gateway, serial_number](Gateway::GatewayError error, const nlohmann::json& result) {
+                                   if (m_is_closing || gateway != m_gateway_service.get() || error)
+                                       return;
+                                   const nlohmann::json device = Gateway::AutoConnect::find_listed_device(result, serial_number);
+                                   if (device.is_null() || !device.contains("type") || !device["type"].is_string())
+                                       return;
+                                   const std::string type = Gateway::AutoConnect::connect_type_from_device_type(device["type"].get<std::string>());
+                                   if (!type.empty() && app_config->get("last_connected_gateway_sn") == serial_number)
+                                       app_config->set("last_connected_gateway_type", type);
+                               });
+}
+
+// Reconnects the last printer once per gateway start when the gateway reports no connected device. The gateway
+// keeps no connection across launches, and the Device page only connects on user action. Failures are logged only:
+// the UI is never switched or interrupted.
+void GUI_App::start_gateway_auto_connect()
+{
+    if (m_gateway_auto_connect_started || !m_gateway_service || app_config == nullptr)
+        return;
+    if (!app_config->get_bool("auto_connect_last_printer") || app_config->get("last_connected_gateway_sn").empty())
+        return;
+    m_gateway_auto_connect_started = true;
+    m_gateway_auto_connect_retries = 0;
+    BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] reconnecting last printer sn=" << app_config->get("last_connected_gateway_sn");
+    run_gateway_auto_connect_attempt();
+}
+
+void GUI_App::schedule_gateway_auto_connect_retry()
+{
+    if (m_gateway_auto_connect_retries >= std::size(kGatewayAutoConnectRetryDelaysMs)) {
+        BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] giving up; connect on the Device page";
+        return;
+    }
+    if (m_gateway_auto_connect_timer == nullptr) {
+        m_gateway_auto_connect_timer = new wxTimer(this);
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { run_gateway_auto_connect_attempt(); }, m_gateway_auto_connect_timer->GetId());
+    }
+    m_gateway_auto_connect_timer->StartOnce(kGatewayAutoConnectRetryDelaysMs[m_gateway_auto_connect_retries++]);
+}
+
+void GUI_App::run_gateway_auto_connect_attempt()
+{
+    const std::string serial_number = app_config != nullptr ? app_config->get("last_connected_gateway_sn") : std::string{};
+    if (m_is_closing || !m_gateway_service || serial_number.empty() || gateway_device_connected() ||
+        !app_config->get_bool("auto_connect_last_printer"))
+        return;
+
+    const Gateway::GatewayService* gateway = m_gateway_service.get();
+    m_gateway_service->request(
+        "query.device.list", nlohmann::json::object(),
+        [this, gateway, serial_number](Gateway::GatewayError error, const nlohmann::json& result) {
+            // The user may have connected on the Device page, or the gateway restarted, in the meantime.
+            if (m_is_closing || gateway != m_gateway_service.get() || gateway_device_connected())
+                return;
+            if (error) {
+                BOOST_LOG_TRIVIAL(warning) << "[gateway][auto-connect] query.device.list failed: " << error.message;
+                schedule_gateway_auto_connect_retry();
+                return;
+            }
+
+            const Gateway::AutoConnect::Plan plan = Gateway::AutoConnect::plan_connect(
+                result, serial_number, app_config->get("last_connected_gateway_type"), m_gateway_account.is_login);
+            switch (plan.decision) {
+            case Gateway::AutoConnect::Decision::AlreadyConnected:
+                BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] gateway lists sn=" << serial_number << " as connected";
+                query_gateway_current_device();
+                return;
+            case Gateway::AutoConnect::Decision::NeedsLogin:
+                BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] sn=" << serial_number << " is a cloud printer and no account is logged in";
+                schedule_gateway_auto_connect_retry();
+                return;
+            case Gateway::AutoConnect::Decision::NotListed:
+                BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] sn=" << serial_number << " is not listed yet";
+                if (m_gateway_auto_connect_retries == 0)
+                    m_gateway_service->request("query.device.discovery", nlohmann::json::object(), nullptr);
+                schedule_gateway_auto_connect_retry();
+                return;
+            case Gateway::AutoConnect::Decision::Connect: break;
+            }
+
+            BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] action.device.connect " << plan.params.dump();
+            m_gateway_service->request(
+                "action.device.connect", plan.params,
+                [this, gateway, serial_number](Gateway::GatewayError connect_error, const nlohmann::json&) {
+                    if (m_is_closing || gateway != m_gateway_service.get())
+                        return;
+                    if (connect_error) {
+                        BOOST_LOG_TRIVIAL(warning) << "[gateway][auto-connect] connect failed: " << connect_error.message;
+                        if (Gateway::AutoConnect::is_unknown_device_error(connect_error.message)) {
+                            // The gateway forgot the printer (removed or unbound): stop trying it on later starts.
+                            if (app_config->get("last_connected_gateway_sn") == serial_number) {
+                                app_config->set("last_connected_gateway_sn", "");
+                                app_config->set("last_connected_gateway_type", "");
+                            }
+                        } else if (connect_error.message.find("cancelled") == std::string::npos && !gateway_device_connected()) {
+                            // "cancelled by newer operation" means the user connected on the Device page: leave it be.
+                            schedule_gateway_auto_connect_retry();
+                        }
+                        return;
+                    }
+                    BOOST_LOG_TRIVIAL(info) << "[gateway][auto-connect] connected sn=" << serial_number;
+                    query_gateway_current_device();
+                },
+                kGatewayAutoConnectTimeoutMs);
+        });
 }
 
 void GUI_App::apply_gateway_machine_slots(std::vector<ConnectMachineInfo> slots)

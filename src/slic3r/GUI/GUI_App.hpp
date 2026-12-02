@@ -29,6 +29,7 @@
 #include <wx/font.h>
 #include <wx/string.h>
 #include <wx/snglinst.h>
+#include <wx/timer.h>
 #include <wx/msgdlg.h>
 
 #include <atomic>
@@ -382,6 +383,10 @@ private:
     };
     GatewayDeviceState m_gateway_device;
     std::string m_gateway_loaded_base_url;
+    // Reconnect to the last printer once per gateway start (see start_gateway_auto_connect()).
+    bool        m_gateway_auto_connect_started{false};
+    size_t      m_gateway_auto_connect_retries{0};
+    wxTimer*    m_gateway_auto_connect_timer{nullptr}; // created on first use, owned by the wx event machinery
 
   public:
     DynamicPrintConfig*             get_host_config() {
@@ -634,6 +639,10 @@ private:
     void            query_gateway_current_device();
     void            query_gateway_device_objects();
     void            clear_gateway_device();
+    void            record_gateway_last_device(const std::string& serial_number);
+    void            start_gateway_auto_connect();
+    void            run_gateway_auto_connect_attempt();
+    void            schedule_gateway_auto_connect_retry();
     void            apply_gateway_machine_slots(std::vector<ConnectMachineInfo> slots);
     void            clear_gateway_machine_slots();
     void            refresh_gateway_machine_slots_ui();

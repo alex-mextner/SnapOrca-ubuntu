@@ -628,6 +628,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/GatewayDevice.cpp
     Utils/GatewayDevice.hpp
     Utils/GatewayAccount.cpp
+    Utils/GatewayAutoConnect.cpp
+    Utils/GatewayAutoConnect.hpp
     Utils/GatewayAccount.hpp
     Utils/GatewayService.cpp
     Utils/GatewayService.hpp

@@ -76,7 +76,10 @@ struct RpcFrame
     nlohmann::json params;
 };
 
-nlohmann::json                build_jsonrpc_request(std::int64_t id, std::string_view method, const nlohmann::json& params);
+// timeout_ms > 0 adds the optional top-level "timeout_ms" frame field: how long the gateway may spend on the call
+// (the gateway default is too short for calls that wait for a user, such as printer-screen approval).
+nlohmann::json                build_jsonrpc_request(std::int64_t id, std::string_view method, const nlohmann::json& params,
+                                                    std::int64_t timeout_ms = 0);
 std::string                   format_cli_version(const nlohmann::json& manifest);
 GatewayError                  parse_health(const std::string& body, HealthInfo& health);
 std::string                   parse_device_sn(const nlohmann::json& params);

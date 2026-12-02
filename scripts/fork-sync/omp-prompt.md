@@ -24,10 +24,14 @@ Steps:
    - scripts/flatten_profile.py.
    - Linux updater: ORCA_FORK_BUILD / ORCA_LINUX_UPDATE_URL (version.inc, GeneratedConfig.hpp.in),
      the platform_type "linux" branch of GUI_App::check_new_version_sf, AppImageUpdater, GUI_App::download_update.
-   - Dropped in the v2.4.1 sync, do not restore: LAN auto-connect (LanAutoConnect, sm_lan_on_connected /
-     sm_lan_on_connection_lost, "auto_connect_last_printer", "last_connected_device"). Upstream v2.4.1
-     removed what it hooked into (AppConfig DeviceInfo, SSWCP_MqttAgent_Instance, the Flutter
-     `local_devices_arrived` message); printers are now connected by the Snapmaker Connect gateway CLI.
+   - Gateway-based auto-connect of the last printer: Utils/GatewayAutoConnect.{hpp,cpp}, the
+     `timeout_ms` parameter of GatewayService::request / build_jsonrpc_request, and in GUI_App.cpp
+     start_gateway_auto_connect / run_gateway_auto_connect_attempt / record_gateway_last_device (called from
+     query_gateway_current_device), app_config keys "auto_connect_last_printer" (default true),
+     "last_connected_gateway_sn", "last_connected_gateway_type", and the matching Preferences checkbox.
+     It replaced the v2.4.0 LanAutoConnect (sm_lan_on_connected, "last_connected_device", CA pinning), which
+     v2.4.1 made obsolete: printers are now connected by the closed-source gateway CLI (`action.device.connect`
+     over the gateway WebSocket). Do not restore the old LanAutoConnect; keep the gateway version working.
    - Test fixes in tests/ (Catch2 v3 header, bed temperature, placeholder parser, SSWCP).
    When upstream fixed the same problem itself, prefer upstream's version and drop ours.
 3. Exit codes 11/12/13 (build, tests, smoke): find the root cause and fix it with a minimal commit;

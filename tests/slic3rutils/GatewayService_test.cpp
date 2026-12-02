@@ -82,7 +82,7 @@ struct FakeWebSocket final : public WebSocketTransport
         const nlohmann::json request = nlohmann::json::parse(message);
         if (request.value("method", "") == "action.device.watch") {
             listener.message(nlohmann::json{{"jsonrpc", "2.0"}, {"id", request["id"]}, {"result", {{"watching", true}}}}.dump());
-        } else if (request.value("method", "") == "sync.echo") {
+        } else if (request.value("method", "") == "sync.echo" || request.value("method", "") == "action.device.connect") {
             listener.message(nlohmann::json{{"jsonrpc", "2.0"}, {"id", request["id"]}, {"result", {{"echoed", true}}}}.dump());
         } else if (request.value("method", "") == "sync.malformed_error") {
             listener.message(
@@ -562,4 +562,42 @@ TEST_CASE("request_sync fails fast when the service stops while waiting", "[gate
     const int code = error_code.load();
     REQUIRE((code == static_cast<int>(GatewayErrorCode::NotConnected) || code == static_cast<int>(GatewayErrorCode::Cancelled)));
     REQUIRE(elapsed_ms.load() < 3000); // nowhere near the 10 s timeout
+}
+
+TEST_CASE("request forwards timeout_ms to the gateway frame only when set", "[gateway][service][auto_connect]")
+{
+    std::shared_ptr<ConnectionProcessManager> process;
+    std::shared_ptr<FakeHttp>                 http;
+    std::shared_ptr<FakeWebSocket>            websocket;
+    GatewayService                            service(GatewayService::Config{}, make_dependencies(process, http, websocket));
+    REQUIRE(service.start("en-US"));
+    REQUIRE(wait_for_state(service, ConnectionState::Connected));
+
+    std::promise<void> plain_done;
+    std::promise<void> timed_done;
+    service.request("action.device.connect", {{"type", "LAN"}, {"sn", "A1"}}, [&](GatewayError error, const nlohmann::json&) {
+        REQUIRE(!error);
+        plain_done.set_value();
+    });
+    plain_done.get_future().wait();
+    service.request(
+        "action.device.connect", {{"type", "LAN"}, {"sn", "A1"}},
+        [&](GatewayError error, const nlohmann::json&) {
+            REQUIRE(!error);
+            timed_done.set_value();
+        },
+        30000);
+    timed_done.get_future().wait();
+
+    std::lock_guard<std::mutex> lock(websocket->mutex);
+    std::vector<nlohmann::json> connects;
+    for (const std::string& frame : websocket->sent) {
+        const nlohmann::json parsed = nlohmann::json::parse(frame);
+        if (parsed.value("method", "") == "action.device.connect")
+            connects.push_back(parsed);
+    }
+    REQUIRE(connects.size() == 2);
+    REQUIRE_FALSE(connects[0].contains("timeout_ms"));
+    REQUIRE(connects[1].at("timeout_ms") == 30000);
+    service.stop();
 }

@@ -324,6 +324,11 @@ void AppConfig::set_defaults()
         set_bool("remember_printer_config", true);
     }
 
+    // Reconnect to the last printer through the connection gateway on startup.
+    if (get("auto_connect_last_printer").empty()) {
+        set_bool("auto_connect_last_printer", true);
+    }
+
     if (get("auto_calculate_when_filament_change").empty()){
         set_bool("auto_calculate_when_filament_change", true);
     }

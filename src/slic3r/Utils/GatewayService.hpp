@@ -137,7 +137,8 @@ public:
     void set_notification_handler(const std::string& method, NotificationCallback callback);
     void clear_notification_handler(const std::string& method);
 
-    std::int64_t request(const std::string& method, const nlohmann::json& params, RpcCallback callback);
+    // timeout_ms > 0 is forwarded to the gateway as the frame's "timeout_ms" (see build_jsonrpc_request).
+    std::int64_t request(const std::string& method, const nlohmann::json& params, RpcCallback callback, std::int64_t timeout_ms = 0);
     // Synchronous request. The callback is invoked directly on the websocket thread (bypassing
     // the dispatcher), so this is safe from any thread except the gateway's own websocket I/O
     // thread: waiting there would block the only thread that can deliver the response.
@@ -170,7 +171,7 @@ private:
     ApiResult    get_json(const std::string& path);
     ApiResult    post_json(const std::string& path, const nlohmann::json& body);
     std::int64_t next_request_id();
-    std::int64_t send_request(const std::string& method, const nlohmann::json& params, RpcCallback callback);
+    std::int64_t send_request(const std::string& method, const nlohmann::json& params, RpcCallback callback, std::int64_t timeout_ms);
 
     Config                  config_;
     Dependencies            dependencies_;

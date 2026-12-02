@@ -16,10 +16,12 @@ bool get_string(const nlohmann::json& object, const char* key, std::string& valu
 
 } // namespace
 
-nlohmann::json build_jsonrpc_request(std::int64_t id, std::string_view method, const nlohmann::json& params)
+nlohmann::json build_jsonrpc_request(std::int64_t id, std::string_view method, const nlohmann::json& params, std::int64_t timeout_ms)
 {
     nlohmann::json request{{"jsonrpc", "2.0"}, {"id", id}, {"method", std::string{method}}};
     request["params"] = params.is_null() ? nlohmann::json::object() : params;
+    if (timeout_ms > 0)
+        request["timeout_ms"] = timeout_ms;
     return request;
 }
 
